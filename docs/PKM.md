@@ -31,7 +31,7 @@ Health checks include the following logic.
 * Are all nodes in the cluster in an `online` state?
   * Nodes should NOT be in a `standby`, `maintaince`, `pending`, `unclean`, or `shutdown` state. 
 * Are all resources in the cluster in an `active` state?
-  * Resources should NOT be in a `blocked` or `failed` state.
+  * Resources should NOT be in a `blocked` or `failed` state. One of these problems alone fails the check.
 * Is there a primary (MASTER) node active?
   * For PKM is the checked by looking at the `pgsql-status` attributes on the cluster nodes.
 
@@ -49,14 +49,14 @@ func isNodeHealthy(n crm.Node) bool {
 // Code from `${PROJECT_ROOT}/cmd/helpers.go` file 
 // ...
   for _, r := range cs.Resources.StandAlone {
-      if !r.Active && r.Blocked && r.Failed {
+      if !isResourceHealthy(r.Active, r.Blocked, r.Failed) {
         return fmt.Errorf("resource %v is not in a healthy state", r.Name)
       }
   }
 
   for _, g := range cs.Resources.Groups {
     for _, r := range g.Resources {
-      if !r.Active && r.Blocked && r.Failed {
+      if !isResourceHealthy(r.Active, r.Blocked, r.Failed) {
         return fmt.Errorf("resource %v is not in a healthy state", r.Name)
       }
     }
@@ -64,7 +64,7 @@ func isNodeHealthy(n crm.Node) bool {
 
   for _, c := range cs.Resources.Cloned {
     for _, r := range c.Resources {
-      if !r.Active && r.Blocked && r.Failed {
+      if !isResourceHealthy(r.Active, r.Blocked, r.Failed) {
         return fmt.Errorf("resource %v is not in a healthy state", r.Name)
       }
     }

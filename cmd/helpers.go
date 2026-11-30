@@ -2,6 +2,7 @@ package cmd
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/xml"
 	"fmt"
 	"io"
@@ -78,63 +79,111 @@ func daysIn(m time.Month) int {
 	return time.Date(time.Now().Year(), m+1, 0, 0, 0, 0, 0, time.Local).Day()
 }
 
-//execCmd will execute a system command and return the output as a string value.
-// if a command is long running you can choose to stream the output of the command
-// from stdout by setting `streamStdOut` to true.
-func execCmd(cmd string, streamStdOut bool) string {
-	_, err := exec.LookPath(strings.Split(cmd, " ")[0])
-
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "failed to execute command: `%s`\ncommand: %v was not found in $PATH\n", cmd, strings.Split(cmd, " ")[0])
-		os.Exit(1)
+// execCmd runs a system command through bash and returns its standard output.
+// Set `streamStdOut` to true to print the output of a long-running command as it
+// arrives. Every program in the command line, including each stage of a
+// pipeline, must be in $PATH. A command that cannot start or that exits
+// non-zero returns an error that includes its standard error.
+func execCmd(cmd string, streamStdOut bool) (string, error) {
+	for _, prog := range commandsIn(cmd) {
+		if _, err := exec.LookPath(prog); err != nil {
+			return "", fmt.Errorf("failed to execute command `%s`: %v was not found in $PATH", cmd, prog)
+		}
 	}
 
 	osCmd := exec.Command("bash", "-c", cmd)
 
+	var stderr bytes.Buffer
+	osCmd.Stderr = &stderr
+
 	stdout, err := osCmd.StdoutPipe()
 	if err != nil {
-		panic(err)
+		return "", fmt.Errorf("failed to execute command `%s`: %w", cmd, err)
 	}
 
-	err = osCmd.Start()
-	if err != nil {
-		panic(err)
+	if err := osCmd.Start(); err != nil {
+		return "", fmt.Errorf("failed to execute command `%s`: %w", cmd, err)
 	}
 
-	var str string
+	var out strings.Builder
 	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 0, 64*1024), 16*1024*1024)
 	for scanner.Scan() {
 		if streamStdOut {
 			fmt.Println(scanner.Text())
 		}
-		str += scanner.Text()
+		out.WriteString(scanner.Text())
+		out.WriteString("\n")
 	}
-	err = osCmd.Wait()
+	scanErr := scanner.Err()
 
+	if err := osCmd.Wait(); err != nil {
+		return out.String(), fmt.Errorf("command `%s` failed: %w\n%s", cmd, err, strings.TrimSpace(stderr.String()))
+	}
+	if scanErr != nil {
+		return out.String(), fmt.Errorf("failed to read the output of `%s`: %w", cmd, scanErr)
+	}
+
+	return out.String(), nil
+}
+
+// commandsIn returns the program name of each stage of a shell command line,
+// for example ["yes", "pg-rex_switchover"] for "yes | pg-rex_switchover".
+func commandsIn(cmd string) []string {
+	var progs []string
+	for _, stage := range strings.FieldsFunc(cmd, func(r rune) bool {
+		return r == '|' || r == ';' || r == '&'
+	}) {
+		if f := strings.Fields(stage); len(f) > 0 {
+			progs = append(progs, f[0])
+		}
+	}
+	return progs
+}
+
+// clusterStatusNow reads the live cluster status with `crm_mon -fA1 --as-xml`.
+func clusterStatusNow() (crm.ClusterStatus, error) {
+	out, err := execCmd("crm_mon -fA1 --as-xml", false)
 	if err != nil {
-		panic(err)
+		return crm.ClusterStatus{}, err
 	}
+	return getClusterStatus(strings.NewReader(out))
+}
 
-	return str
+// targetWeekday returns the weekday set by `whatDay` in the configuration, in
+// the form time.Weekday.String() uses, for example "Sunday". An empty value
+// means Sunday. The value is not case-sensitive.
+func targetWeekday() (string, error) {
+	day := strings.TrimSpace(viper.GetString("whatDay"))
+	if day == "" {
+		return time.Sunday.String(), nil
+	}
+	for d := time.Sunday; d <= time.Saturday; d++ {
+		if strings.EqualFold(day, d.String()) {
+			return d.String(), nil
+		}
+	}
+	return "", fmt.Errorf("`whatDay` is %q, which is not a weekday name such as Sunday", day)
 }
 
 // getClusterStatus provided a reader containing the xml output from the command `crm_mon --as-xml`
 // will return a `crm.ClusterStatus` object. This object will contain cluster data such as nodes, node status,
 // resrouces, etc. (See `../crm/types.go`  for more information on the `crm.ClusterStatus` object.)
-func getClusterStatus(r io.Reader) crm.ClusterStatus {
-	scanner := bufio.NewScanner(r)
-
-	var databytes []byte = make([]byte, 0)
-	for scanner.Scan() {
-		databytes = append(databytes, scanner.Bytes()...)
-	}
-
+func getClusterStatus(r io.Reader) (crm.ClusterStatus, error) {
 	var cs crm.ClusterStatus
-	if err := xml.Unmarshal(databytes, &cs); err != nil {
-		panic(err)
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return cs, fmt.Errorf("failed to read the cluster status: %w", err)
 	}
+	if err := xml.Unmarshal(data, &cs); err != nil {
+		return cs, fmt.Errorf("failed to parse the cluster status XML: %w", err)
+	}
+	return cs, nil
+}
 
-	return cs
+// isResourceHealthy returns true if a resource is active, not blocked, and not failed.
+func isResourceHealthy(active, blocked, failed bool) bool {
+	return active && !blocked && !failed
 }
 
 // isNodeHealthy returns true if a cluster node is in an online status only.
@@ -143,9 +192,9 @@ func isNodeHealthy(n crm.Node) bool {
 	return n.Online && !n.Standby && !n.Maintenance && !n.Pending && !n.Unclean && !n.Shutdown
 }
 
-// isClusterHealthy returns true if nodes check as healthy (see `isNodeHealthy`), and it checks to make sure all
-// resources are in a good state. This function does not check the attributes of nodes. That should be does on a
-// per cluster bases depending on what attributes are attached to your nodes.
+// isClusterHealthy returns nil if every node is healthy (see `isNodeHealthy`) and
+// every resource is healthy (see `isResourceHealthy`). It does not check node
+// attributes. Each cluster type checks its own attributes.
 func isClusterHealthy(cs crm.ClusterStatus) error {
 
 	for _, n := range cs.Nodes {
@@ -155,14 +204,14 @@ func isClusterHealthy(cs crm.ClusterStatus) error {
 	}
 
 	for _, r := range cs.Resources.StandAlone {
-		if !r.Active && r.Blocked && r.Failed {
+		if !isResourceHealthy(r.Active, r.Blocked, r.Failed) {
 			return fmt.Errorf("resource %v is not in a healthy state", r.Name)
 		}
 	}
 
 	for _, g := range cs.Resources.Groups {
 		for _, r := range g.Resources {
-			if !r.Active && r.Blocked && r.Failed {
+			if !isResourceHealthy(r.Active, r.Blocked, r.Failed) {
 				return fmt.Errorf("resource %v is not in a healthy state", r.Name)
 			}
 		}
@@ -170,7 +219,7 @@ func isClusterHealthy(cs crm.ClusterStatus) error {
 
 	for _, c := range cs.Resources.Cloned {
 		for _, r := range c.Resources {
-			if !r.Active && r.Blocked && r.Failed {
+			if !isResourceHealthy(r.Active, r.Blocked, r.Failed) {
 				return fmt.Errorf("resource %v is not in a healthy state", r.Name)
 			}
 		}
@@ -195,8 +244,9 @@ func sendEmail(msg string) {
 	smtpPort = viper.GetString("email.smtpPort")
 	subjectLine := viper.GetString("email.subject")
 
-	if emailFrom == "" || emailTo == nil || smtpHost == "" || smtpPort == "" {
-		fmt.Fprintf(os.Stderr, "email properties have not been set in the configuration file.\nNo emails will be sent out!\n")
+	if emailFrom == "" || len(emailTo) == 0 || smtpHost == "" || smtpPort == "" {
+		fmt.Fprintf(os.Stderr, "email properties have not been set in the configuration file.\nNo emails will be sent out!\nMessage:\n%s\n", msg)
+		return
 	}
 
 	// Message.
@@ -205,6 +255,6 @@ func sendEmail(msg string) {
 	// Sending email.
 	err := smtp.SendMail(smtpHost+":"+smtpPort, nil, emailFrom, emailTo, mailMessage)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "%v", err)
+		fmt.Fprintf(os.Stderr, "failed to send email: %v\nMessage:\n%s\n", err, msg)
 	}
 }

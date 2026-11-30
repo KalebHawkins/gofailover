@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/KalebHawkins/gofailover/crm"
@@ -19,7 +18,9 @@ type SUMSCluster struct {
 
 // SUMSCluster.failoverCmd() runs the command to perform the failover for SUMS database nodes.
 func (sc *SUMSCluster) failoverCmd() {
-	execCmd("yes | pg-rex_switchover", true)
+	if _, err := execCmd("yes | pg-rex_switchover", true); err != nil {
+		sc.handleError(err, sc.clusterStatus)
+	}
 }
 
 // SUMSCluster.getPrimaryNode() returns the cluster's current primary node by looking at the pgsql-status attribute of the nodes.
@@ -72,12 +73,12 @@ Cluster Status:
 // active in the cluster. If there is not that is a clear sign the cluster is not in a healthy state and another call to
 // SUMSCluster.handleError() is made.
 func (sc *SUMSCluster) healthCheck() {
-	status := execCmd("crm_mon -fA1 --as-xml", false)
-	cs := getClusterStatus(strings.NewReader(status))
-
-	err := isClusterHealthy(cs)
-
+	cs, err := clusterStatusNow()
 	if err != nil {
+		sc.handleError(err, cs)
+	}
+
+	if err := isClusterHealthy(cs); err != nil {
 		sc.handleError(err, cs)
 	}
 
@@ -114,11 +115,11 @@ func (sc *SUMSCluster) startFailover() {
 	// Get the current ordinal and weekday. For example 1st of Sunday month would be
 	// returned as 1 Sunday.
 	ordinalDay, weekDay := getDay(time.Now())
-	whatWeekDay := viper.GetString("whatDay")
-	if whatWeekDay == "" {
-		whatWeekDay = "Sunday"
+	whatWeekDay, err := targetWeekday()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	whatWeekDay = strings.Title(whatWeekDay)
 
 	// If it is the 1st Sunday of the month perform health checks
 	if ordinalDay == 1 && weekDay == whatWeekDay {

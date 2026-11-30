@@ -3,9 +3,7 @@ package cmd
 import (
 	"bytes"
 	"fmt"
-	"io/ioutil"
 	"os"
-	"strings"
 
 	"github.com/KalebHawkins/gofailover/crm"
 	"github.com/spf13/cobra"
@@ -15,23 +13,35 @@ import (
 var statusCmd = &cobra.Command{
 	Use:   "status",
 	Short: "Return the status of a cluster and its nodes",
-	Long:  `Return the status of a cluster and its nodes`,
-	Run: func(cmd *cobra.Command, args []string) {
+	Long: `Return the status of a cluster and its nodes.
 
+With --health-check, the command also checks the nodes and resources. It
+prints "Cluster is healthy" or the problem it found, and exits 1 if the
+cluster is not healthy.`,
+	Run: func(cmd *cobra.Command, args []string) {
 		var cs crm.ClusterStatus
+		var err error
+
 		// If the file flag is specified we parse our data from a test xml file.
+		// Otherwise we pull the cluster status from `crm_mon -fA1 --as-xml`.
 		if file != "" {
-			cs = statusFromFile(file)
-			fmt.Println(cs)
-		} else { // If the file flag is not enabled then we pull the cluster status from the crm_mon -fA1 --as-xml command.
-			xml := execCmd("crm_mon -fA1 --as-xml", false)
-			cs = getClusterStatus(strings.NewReader(xml))
-			fmt.Println(cs)
+			cs, err = statusFromFile(file)
+		} else {
+			cs, err = clusterStatusNow()
+		}
+		if err != nil {
+			fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
 		}
 
-		// if the checkHealth flag is enabled then the cluster's nodes and resource states are checked.
+		fmt.Println(cs)
+
 		if checkHealth {
-			isClusterHealthy(cs)
+			if err := isClusterHealthy(cs); err != nil {
+				fmt.Fprintln(os.Stderr, "Cluster is not healthy:", err)
+				os.Exit(1)
+			}
+			fmt.Println("Cluster is healthy")
 		}
 	},
 }
@@ -46,18 +56,11 @@ func init() {
 	statusCmd.Flags().BoolVarP(&checkHealth, "health-check", "", false, "performs health check on the cluster")
 }
 
-// statusFromFile is a wrapper to pull the cluster status from a test xml file.
-func statusFromFile(filePath string) crm.ClusterStatus {
-	if _, err := os.Stat(file); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
-	}
-
-	f, err := ioutil.ReadFile(filePath)
+// statusFromFile reads the cluster status from a saved `crm_mon --as-xml` file.
+func statusFromFile(filePath string) (crm.ClusterStatus, error) {
+	f, err := os.ReadFile(filePath)
 	if err != nil {
-		panic(err)
+		return crm.ClusterStatus{}, err
 	}
-	cs := getClusterStatus(bytes.NewReader(f))
-
-	return cs
+	return getClusterStatus(bytes.NewReader(f))
 }

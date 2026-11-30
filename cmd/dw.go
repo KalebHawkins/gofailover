@@ -22,7 +22,9 @@ func (dwc *DeviceWISECluster) failoverCmd() {
 	// Moving the PCS resource indirectly creates a location constraint on the resource.
 	// So we need to make sure that once the resource is moved we clear that location constraint.
 	fmt.Println("Running: pcs resource move dwgrp")
-	execCmd("pcs resource move dwgrp", false)
+	if _, err := execCmd("pcs resource move dwgrp", false); err != nil {
+		dwc.handleError(err, dwc.clusterStatus)
+	}
 
 	// There needs to sleep time between clearing the resource constriants
 	// and moving the resource group to the other node. If this timer isn't here the code
@@ -31,12 +33,18 @@ func (dwc *DeviceWISECluster) failoverCmd() {
 	time.Sleep(25 * time.Second)
 
 	fmt.Println("Running: pcs resource clear dwgrp")
-	execCmd("pcs resource clear dwgrp", false)
+	if _, err := execCmd("pcs resource clear dwgrp", false); err != nil {
+		dwc.handleError(err, dwc.clusterStatus)
+	}
 
 	// This section performs a confirmation that the location consttraints were removed. If they
 	// were not removed as intended then we flag an email to be sent and exit.
 	fmt.Println("Confirming location constraints were removed")
-	if results := execCmd("pcs constraint location", false); strings.Contains(results, "Node:") {
+	results, err := execCmd("pcs constraint location", false)
+	if err != nil {
+		dwc.handleError(err, dwc.clusterStatus)
+	}
+	if strings.Contains(results, "Node:") {
 		dwc.handleError(
 			fmt.Errorf("failed to clear location constraints:\n%v\n\nPlease login to one of the cluster nodes and run `pcs resource clear dwgrp` manually to attempt to clear constraints", results),
 			dwc.clusterStatus)
@@ -47,9 +55,15 @@ func (dwc *DeviceWISECluster) failoverCmd() {
 // is currently running the `dwgrp` resource group. An error is returned if that node isn't found.
 func (dwc *DeviceWISECluster) getPrimaryNode() (string, error) {
 	for _, rgrp := range dwc.clusterStatus.Resources.Groups {
-		if rgrp.Name == "dwgrp" {
-			return rgrp.Resources[0].Node.Name, nil
+		if rgrp.Name != "dwgrp" {
+			continue
 		}
+		for _, r := range rgrp.Resources {
+			if r.Node.Name != "" {
+				return r.Node.Name, nil
+			}
+		}
+		return "", fmt.Errorf("resource group dwgrp is not running on any node. please check the cluster's health")
 	}
 
 	return "", fmt.Errorf("unable to find primary node in cluster. please check the cluster's health")
@@ -59,7 +73,7 @@ func (dwc *DeviceWISECluster) getPrimaryNode() (string, error) {
 // This function does perform a call os.Exit(1) meaning no further execution will take place.
 func (dwc *DeviceWISECluster) handleError(err error, cs crm.ClusterStatus) {
 	msg := `There was an error encounter when attempting to perform a failover on the DeviceWISE nodes.
-Failover procedures will not be performed until this is corrected. Please see the erorr message below along with the cluster status.
+Failover procedures will not be performed until this is corrected. Please see the error message below along with the cluster status.
 
 Error Message:
 %v
@@ -89,12 +103,12 @@ Cluster Status:
 // Cluster health checks are performed by checking that all nodes are in a healthy state and all resources are in a
 // active state.
 func (dwc *DeviceWISECluster) healthCheck() {
-	status := execCmd("crm_mon -fA1 --as-xml", false)
-	cs := getClusterStatus(strings.NewReader(status))
-
-	err := isClusterHealthy(cs)
-
+	cs, err := clusterStatusNow()
 	if err != nil {
+		dwc.handleError(err, cs)
+	}
+
+	if err := isClusterHealthy(cs); err != nil {
 		dwc.handleError(err, cs)
 	}
 
@@ -124,12 +138,11 @@ func (dwc *DeviceWISECluster) startFailover() {
 	}
 
 	ordinalDay, weekDay := getDay(time.Now())
-	whatWeekDay := viper.GetString("whatDay")
-	if whatWeekDay == "" {
-		whatWeekDay = "Sunday"
+	whatWeekDay, err := targetWeekday()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-
-	whatWeekDay = strings.Title(whatWeekDay)
 
 	if ordinalDay == 1 && weekDay == whatWeekDay {
 		dwc.healthCheck()

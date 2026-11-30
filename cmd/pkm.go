@@ -3,7 +3,6 @@ package cmd
 import (
 	"fmt"
 	"os"
-	"strings"
 	"time"
 
 	"github.com/KalebHawkins/gofailover/crm"
@@ -19,7 +18,9 @@ type PKMCluster struct {
 
 // PKMCluster.failoverCmd() runs the command to perform the failover for PKM database nodes.
 func (pc *PKMCluster) failoverCmd() {
-	execCmd("yes | pg-rex_switchover", true)
+	if _, err := execCmd("yes | pg-rex_switchover", true); err != nil {
+		pc.handleError(err, pc.clusterStatus)
+	}
 }
 
 // PKMCluster.getPrimaryNode() returns the cluster's current primary node by looking at the pgsql-status attribute of the nodes.
@@ -72,12 +73,12 @@ Cluster Status:
 // active in the cluster. If there is not that is a clear sign the cluster is not in a healthy state and another call to
 // PKMCluster.handleError() is made.
 func (pc *PKMCluster) healthCheck() {
-	status := execCmd("crm_mon -fA1 --as-xml", false)
-	cs := getClusterStatus(strings.NewReader(status))
-
-	err := isClusterHealthy(cs)
-
+	cs, err := clusterStatusNow()
 	if err != nil {
+		pc.handleError(err, cs)
+	}
+
+	if err := isClusterHealthy(cs); err != nil {
 		pc.handleError(err, cs)
 	}
 
@@ -114,11 +115,11 @@ func (pc *PKMCluster) startFailover() {
 	// Get the current ordinal and weekday. For example 1st of Sunday month would be
 	// returned as 1 Sunday.
 	ordinalDay, weekDay := getDay(time.Now())
-	whatWeekDay := viper.GetString("whatDay")
-	if whatWeekDay == "" {
-		whatWeekDay = "Sunday"
+	whatWeekDay, err := targetWeekday()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, err)
+		os.Exit(1)
 	}
-	whatWeekDay = strings.Title(whatWeekDay)
 
 	// If it is the 1st Sunday of the month perform health checks
 	if ordinalDay == 1 && weekDay == whatWeekDay {

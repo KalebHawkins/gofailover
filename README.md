@@ -27,6 +27,15 @@ The above logic can be broken down as follows:
 
 > See the [`docs`](docs/) folder for more information on the tool.
 
+## Configuration and Errors
+
+- Use `--config <file>` to give the config file. Without it, the tool reads `$HOME/.gofailover.yaml`. If only the older `$HOME/.test.yaml` exists, the tool reads that file.
+- If `--config` names a file that cannot be read, the tool stops with exit code 1.
+- `whatDay` is not case-sensitive. An empty value means Sunday. A value that is not a weekday name stops the tool with exit code 1.
+- If a command fails (for example `pcs`, `crm_mon` or `pg-rex_switchover` exits non-zero or is not in `$PATH`), the tool sends the error email and exits with code 1.
+- If the `email` settings are missing, the tool writes the message to standard error and does not send email.
+- `gofailover status --health-check` prints `Cluster is healthy`, or prints the problem and exits with code 1.
+
 ## Building the Binary
 
 To build a binary you will need the `go compiler (v1.17+)` installed and `GoReleaser (v1.7.0+)`. 
